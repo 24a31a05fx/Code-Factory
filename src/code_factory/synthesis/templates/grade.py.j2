@@ -1,0 +1,192 @@
+"""Deterministic Harbor separate-verifier grader for Click task packages."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+
+def _hash_upstream_tests(repo_root: Path) -> dict[str, str]:
+    tests_dir = repo_root / "tests"
+    hashes: dict[str, str] = {}
+    if not tests_dir.is_dir():
+        return hashes
+    for file_path in sorted(tests_dir.rglob("*")):
+        if not file_path.is_file():
+            continue
+        rel = file_path.relative_to(repo_root).as_posix()
+        parts = set(file_path.relative_to(tests_dir).parts)
+        if "__pycache__" in parts or ".pytest_cache" in parts or file_path.suffix == ".pyc":
+            continue
+        digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        hashes[rel] = digest
+    return hashes
+
+
+def verify_upstream(checksums_path: Path, repo_root: Path, output_path: Path) -> int:
+    expected: dict[str, str] = json.loads(checksums_path.read_text(encoding="utf-8"))
+    observed = _hash_upstream_tests(repo_root)
+
+    missing = sorted(path for path in expected if path not in observed)
+    modified = sorted(
+        path for path in expected if path in observed and observed[path] != expected[path]
+    )
+    extra = sorted(path for path in observed if path not in expected)
+    ok = not (missing or modified or extra)
+
+    payload = {
+        "ok": ok,
+        "expected_count": len(expected),
+        "observed_count": len(observed),
+        "missing": missing,
+        "modified": modified,
+        "extra": extra,
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+def _load_ctrf_statuses(ctrf_path: Path) -> dict[str, str]:
+    if not ctrf_path.is_file():
+        return {}
+    try:
+        data = json.loads(ctrf_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    tests = data.get("results", {}).get("tests", [])
+    statuses: dict[str, str] = {}
+    for entry in tests:
+        if isinstance(entry, dict) and "name" in entry and "status" in entry:
+            statuses[str(entry["name"])] = str(entry["status"])
+    return statuses
+
+
+def _evaluate_manifest(
+    manifest_ids: list[str], statuses: dict[str, str]
+) -> dict[str, Any]:
+    passed: list[str] = []
+    failed: list[str] = []
+    skipped: list[str] = []
+    missing: list[str] = []
+
+    for node_id in manifest_ids:
+        status = statuses.get(node_id)
+        if status is None:
+            missing.append(node_id)
+        elif status == "passed":
+            passed.append(node_id)
+        elif status == "skipped":
+            skipped.append(node_id)
+        else:
+            failed.append(node_id)
+
+    all_passed = (
+        bool(manifest_ids) and not failed and not skipped and not missing
+    )
+    return {
+        "total": len(manifest_ids),
+        "passed": len(passed),
+        "failed": len(failed),
+        "skipped": len(skipped),
+        "missing": len(missing),
+        "all_passed": all_passed,
+        "failed_ids": failed,
+        "skipped_ids": skipped,
+        "missing_ids": missing,
+    }
+
+
+def grade(
+    *,
+    upstream_report_path: Path,
+    ctrf_p2p_path: Path,
+    ctrf_f2p_path: Path,
+    p2p_manifest_path: Path,
+    f2p_manifest_path: Path,
+    breakdown_path: Path,
+    reward_path: Path,
+) -> int:
+    upstream_ok = False
+    upstream_data: dict[str, Any] = {"ok": False, "error": "missing upstream report"}
+    if upstream_report_path.is_file():
+        upstream_data = json.loads(upstream_report_path.read_text(encoding="utf-8"))
+        upstream_ok = bool(upstream_data.get("ok", False))
+
+    p2p_manifest: list[str] = json.loads(p2p_manifest_path.read_text(encoding="utf-8"))
+    f2p_manifest: list[str] = json.loads(f2p_manifest_path.read_text(encoding="utf-8"))
+
+    p2p_eval = _evaluate_manifest(p2p_manifest, _load_ctrf_statuses(ctrf_p2p_path))
+    f2p_eval = _evaluate_manifest(f2p_manifest, _load_ctrf_statuses(ctrf_f2p_path))
+
+    reward = 1 if (upstream_ok and p2p_eval["all_passed"] and f2p_eval["all_passed"]) else 0
+
+    breakdown = {
+        "reward": reward,
+        "upstream_integrity_ok": upstream_ok,
+        "upstream_check": upstream_data,
+        "pass_to_pass_total": p2p_eval["total"],
+        "pass_to_pass_passed": p2p_eval["passed"],
+        "pass_to_pass_failed": p2p_eval["failed"],
+        "pass_to_pass_skipped": p2p_eval["skipped"],
+        "pass_to_pass_missing": p2p_eval["missing"],
+        "fail_to_pass_total": f2p_eval["total"],
+        "fail_to_pass_passed": f2p_eval["passed"],
+        "fail_to_pass_failed": f2p_eval["failed"],
+        "fail_to_pass_skipped": f2p_eval["skipped"],
+        "fail_to_pass_missing": f2p_eval["missing"],
+        "pass_to_pass_details": p2p_eval,
+        "fail_to_pass_details": f2p_eval,
+    }
+    breakdown_path.parent.mkdir(parents=True, exist_ok=True)
+    breakdown_path.write_text(json.dumps(breakdown, indent=2) + "\n", encoding="utf-8")
+
+    reward_path.parent.mkdir(parents=True, exist_ok=True)
+    reward_path.write_text(f"{reward}\n", encoding="utf-8")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--verify-upstream", action="store_true")
+    parser.add_argument("--checksums", type=Path)
+    parser.add_argument("--repo-root", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--upstream-report", type=Path)
+    parser.add_argument("--ctrf-p2p", type=Path)
+    parser.add_argument("--ctrf-f2p", type=Path)
+    parser.add_argument("--p2p-manifest", type=Path)
+    parser.add_argument("--f2p-manifest", type=Path)
+    parser.add_argument("--breakdown", type=Path)
+    parser.add_argument("--reward-file", type=Path)
+    args = parser.parse_args()
+
+    if args.verify_upstream:
+        assert args.checksums and args.repo_root and args.output
+        return verify_upstream(args.checksums, args.repo_root, args.output)
+
+    assert (
+        args.upstream_report
+        and args.ctrf_p2p
+        and args.ctrf_f2p
+        and args.p2p_manifest
+        and args.f2p_manifest
+        and args.breakdown
+        and args.reward_file
+    )
+    return grade(
+        upstream_report_path=args.upstream_report,
+        ctrf_p2p_path=args.ctrf_p2p,
+        ctrf_f2p_path=args.ctrf_f2p,
+        p2p_manifest_path=args.p2p_manifest,
+        f2p_manifest_path=args.f2p_manifest,
+        breakdown_path=args.breakdown,
+        reward_path=args.reward_file,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

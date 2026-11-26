@@ -1,0 +1,33 @@
+schema_version = "1.4"
+artifacts = [
+    { source = "/workspace", exclude = [".git", "__pycache__", ".pytest_cache"] },
+]
+
+[task]
+name = "code-factory/click-{{ slug }}"
+version = "1.0.0"
+description = {{ description_toml }}
+authors = [{ name = "Code Factory", email = "noreply@example.com" }]
+keywords = ["python", "click", "feature-development", {{ subsystem_toml }}]
+
+[metadata]
+base_commit = "{{ base_commit }}"
+repository = "{{ repo_url }}"
+difficulty = "{{ difficulty }}"
+category = "feature_development"
+tags = ["python", "click", {{ archetype_toml }}]
+
+[verifier]
+environment_mode = "separate"
+timeout_sec = 600.0
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+os = "linux"
+workdir = "/workspace"
+cpus = 2
+memory_mb = 4096
+storage_mb = 10240

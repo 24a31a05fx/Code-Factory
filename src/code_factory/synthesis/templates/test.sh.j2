@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+mkdir -p /logs/verifier
+
+python /tests/grade.py \
+  --verify-upstream \
+  --checksums /tests/upstream_checksums.json \
+  --repo-root /workspace \
+  --output /logs/verifier/upstream_check.json || true
+
+pytest \
+  -o cache_dir=/tmp/pytest_cache \
+  --basetemp=/tmp/pytest_p2p \
+  --ctrf=/logs/verifier/ctrf_p2p.json \
+  {{ p2p_file_args }} \
+  > /logs/verifier/p2p_stdout.log 2>&1 || true
+
+pytest \
+  -o cache_dir=/tmp/pytest_cache \
+  --basetemp=/tmp/pytest_f2p \
+  --rootdir=/tests \
+  -c /workspace/pyproject.toml \
+  -o testpaths=feature_tests \
+  --ctrf=/logs/verifier/ctrf_f2p.json \
+  /tests/feature_tests/{{ feature_test_filename }} \
+  > /logs/verifier/f2p_stdout.log 2>&1 || true
+
+python /tests/grade.py \
+  --upstream-report /logs/verifier/upstream_check.json \
+  --ctrf-p2p /logs/verifier/ctrf_p2p.json \
+  --ctrf-f2p /logs/verifier/ctrf_f2p.json \
+  --p2p-manifest /tests/pass_to_pass.json \
+  --f2p-manifest /tests/fail_to_pass.json \
+  --breakdown /logs/verifier/test_breakdown.json \
+  --reward-file /logs/verifier/reward.txt
